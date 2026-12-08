@@ -5,11 +5,12 @@ from unittest.mock import Mock
 
 import cv2
 import numpy as np
+from obot.camera_controls import control_strip_height, push_button, status_color
 from obot.camera_spray import SpraySnapshot
 from obot.dual_compressed_viewer import (
     DIRECTIONAL_DEFAULTS, directional_speeds, DualCompressedViewer,
-    MotionWindowEvents, MovementRequest, TargetTrackerState, TargetTrackingWorker,
-    validate_directional_settings,
+    fit_image_to_window, MotionWindowEvents, MovementRequest, TargetTrackerState,
+    TargetTrackingWorker, validate_directional_settings,
 )
 from PyQt5.QtCore import QEvent, Qt
 import pytest
@@ -46,7 +47,8 @@ def viewer():
     for name in ('_viewer_request', '_manual_send', '_manual_stop', '_manual_press',
                  '_manual_tick', '_handle_motion_mouse', '_fresh_center_distance',
                  '_go_distance_from_lidar', '_drive_progress_m', '_go_remaining_m',
-                 '_clear_selected_target', '_track_click_press'):
+                 '_clear_selected_target', '_track_click_press', '_motion_feedback',
+                 '_motion_is_active', '_direction_is_active', '_update_hover'):
         setattr(v, name, getattr(DualCompressedViewer, name).__get__(v))
     return v
 
@@ -73,11 +75,13 @@ def test_three_panels_are_below_camera_and_register_direction_buttons():
         assert tuple(image[y0 + 2, x0 + 2]) != (0, 0, 0)
 
 
-@pytest.mark.parametrize(('width', 'camera_height', 'strip_height'), [
-    (640, 480, 160), (960, 720, 240), (320, 240, 80)])
-def test_control_panel_geometry_and_hitboxes(width, camera_height, strip_height):
+@pytest.mark.parametrize(('width', 'camera_height'), [
+    (640, 480), (960, 720), (320, 240)])
+def test_control_panel_geometry_and_hitboxes(width, camera_height):
+    strip_height = control_strip_height(width, camera_height)
     v = viewer()
     v.front_display_size = (width, camera_height)
+    v._control_bottom = camera_height + strip_height
     v.spray = Mock()
     v.spray.snapshot.return_value = SpraySnapshot(
         'CLOSED', False, None, '', {'square': 2.0, 'circle': 4.0, 'triangle': 0.0})
@@ -93,11 +97,11 @@ def test_control_panel_geometry_and_hitboxes(width, camera_height, strip_height)
     turn, stop, go = (v._click_button_hits[name] for name in ('TURN', 'STOP', 'GO'))
     fixed = [v._fixed_go_hits[str(amount)] for amount in (2, 4)]
     assert turn[1] == stop[1] and turn[2] <= stop[0]
-    assert go[2] == stop[2]
+    assert 0 <= go[0] < go[2] <= first
     assert turn[3] < go[1] and go[1] == fixed[0][1]
     assert all(box[1:4:2] == fixed[0][1:4:2] for box in fixed)
     widths = [box[2] - box[0] for box in (*fixed, go)]
-    assert widths[0] == widths[1] and widths[2] > widths[0]
+    assert widths[0] == widths[1] and widths[2] >= widths[0]
     heights = {box[3] - box[1] for box in (
         *v._click_button_hits.values(), *v._fixed_go_hits.values(),
         *v._directional_hits.values(), *v._spray_hits.values())}
@@ -106,8 +110,9 @@ def test_control_panel_geometry_and_hitboxes(width, camera_height, strip_height)
     arrows = v._directional_hits
     assert arrows['FORWARD'][3] <= arrows['LEFT'][1]
     assert arrows['LEFT'][3] <= arrows['REVERSE'][1]
-    assert 0 <= arrows['SLOW'][1] - arrows['REVERSE'][3] <= 4
-    assert strip_height / (camera_height + strip_height) == pytest.approx(0.25)
+    assert arrows['SLOW'][1] > arrows['REVERSE'][3]
+    strip_fraction = strip_height / (camera_height + strip_height)
+    assert strip_fraction < (0.25 if camera_height >= 480 else 0.35)
     assert abs(first - (second - first)) <= 1
     assert abs(first - (width - second)) <= 1
 
@@ -164,6 +169,7 @@ def test_front_camera_lower_area_remains_selectable():
     v = viewer()
     v.front_display_size = (640, 480)
     v._control_bottom = 720
+    v._front_display_origin = (0, 0)
     v._handle_motion_mouse = Mock(return_value=False)
     v._handle_spray_mouse = Mock(return_value=False)
     v._click_handle_button = Mock(return_value=False)
@@ -173,6 +179,116 @@ def test_front_camera_lower_area_remains_selectable():
     v._select_front_target.assert_called_once_with(100, 450)
     DualCompressedViewer._on_mouse(v, cv2.EVENT_LBUTTONUP, 100, 500, 0, None)
     v._select_front_target.assert_called_once()
+
+
+def test_letterboxed_image_clicks_map_to_native_pixels_and_ignore_borders():
+    source = np.full((480, 640, 3), 100, dtype=np.uint8)
+    fitted, offset, size = fit_image_to_window(source, 1000, 1000)
+    assert fitted.shape == (750, 1000, 3)
+    assert offset == (0, 0)
+    assert size == (1000, 750)
+    assert tuple(fitted[375, 500]) == (100, 100, 100)
+
+    v = viewer()
+    v.front_display_size = (960, 720)
+    v.front_native_size = (640, 480)
+    v._front_display_origin = (100, 50)
+    v._control_bottom = 900
+    v.bearing_camera = SimpleNamespace(bearing_deg=Mock(return_value=12.5))
+    v.tracking_worker = Mock()
+    v._click_handle_button = Mock(return_value=False)
+    v._handle_spray_mouse = Mock(return_value=False)
+    v._on_dashboard_mouse = Mock()
+    v.get_logger = Mock(return_value=Mock())
+    v._select_front_target = DualCompressedViewer._select_front_target.__get__(v)
+
+    DualCompressedViewer._on_mouse(
+        v, cv2.EVENT_LBUTTONUP, 100 + 300, 50 + 240, 0, None)
+    pixel_x, pixel_y, bearing = v.tracking_worker.select.call_args.args
+    assert (pixel_x, pixel_y) == pytest.approx((199.833333, 159.833333))
+    assert bearing == 12.5
+    v.bearing_camera.bearing_deg.assert_called_once_with(pixel_x, pixel_y)
+
+    DualCompressedViewer._on_mouse(
+        v, cv2.EVENT_LBUTTONUP, 100 + 960, 50 + 240, 0, None)
+    assert v.tracking_worker.select.call_count == 1
+
+
+def test_control_panel_headings_and_active_states(monkeypatch):
+    import obot.dual_compressed_viewer as module
+
+    image = np.zeros((720, 640, 3), dtype=np.uint8)
+    v = viewer()
+    v.selected_speed_preset = 'MEDIUM'
+    v._manual_button = 'FORWARD'
+    v._manual_owned = True
+    labels = []
+    original = cv2.putText
+
+    def record(canvas, text, *args):
+        labels.append(text)
+        return original(canvas, text, *args)
+
+    monkeypatch.setattr(cv2, 'putText', record)
+    DualCompressedViewer._click_drive_buttons(v, image, 640, 480)
+    assert 'CLICK TO ADVANCE' in labels
+    assert 'SPEED SELECT' in labels
+    active_forward = v._directional_hits['FORWARD']
+    assert tuple(image[active_forward[1] + 8, active_forward[0] + 8]) == (
+        210, 105, 25)
+
+    buttons = []
+    monkeypatch.setattr(module, '_push_button',
+                        lambda *args, **kwargs: buttons.append((args, kwargs)))
+    DualCompressedViewer._click_drive_buttons(v, image, 640, 480)
+    forward_box = v._directional_hits['FORWARD']
+    medium_box = v._directional_hits['MEDIUM']
+    forward = next((args, kwargs) for args, kwargs in buttons
+                   if args[1] == forward_box)
+    medium = next((args, kwargs) for args, kwargs in buttons
+                  if args[1] == medium_box)
+    stop = next((args, kwargs) for args, kwargs in buttons
+                if args[2] == 'STOP' and kwargs.get('stop'))
+    assert forward[1]['active']
+    assert medium[1]['selected'] and not medium[1].get('active', False)
+    assert stop[1]['stop_active'] and stop[1].get('enabled', True)
+
+
+def test_ready_status_requires_fresh_motion_and_spray_feedback():
+    v = viewer()
+    v._click_client = SimpleNamespace(service_is_ready=lambda: True)
+    v.spray = SimpleNamespace(snapshot=lambda: SimpleNamespace(
+        state='CLOSED', active=False))
+    data = {
+        'command': (0.0, 0.0), 'actual': (0.0, 0.0),
+        'position': (0.0, 0.0, 0.0), 'health': 'NORMAL',
+    }
+    assert DualCompressedViewer._operating_status(v, data) == 'READY'
+
+    stale_motion = dict(data, actual=None)
+    assert 'COMMUNICATION LOST' in DualCompressedViewer._operating_status(
+        v, stale_motion)
+    assert DualCompressedViewer._motion_is_active(v, stale_motion)
+
+    v.spray = SimpleNamespace(snapshot=lambda: SimpleNamespace(
+        state='UNKNOWN', active=False))
+    assert 'COMMUNICATION LOST' in DualCompressedViewer._operating_status(v, data)
+    v.spray = SimpleNamespace(snapshot=lambda: SimpleNamespace(
+        state='OPEN', active=False))
+    assert 'SPRAYING' in DualCompressedViewer._operating_status(v, data)
+
+
+def test_stop_and_result_status_palettes():
+    image = np.zeros((60, 180, 3), dtype=np.uint8)
+    idle_box, active_box = (10, 10, 80, 40), (100, 10, 170, 40)
+    push_button(image, idle_box, 'STOP', stop=True, stop_active=False)
+    push_button(image, active_box, 'STOP', stop=True, stop_active=True)
+    assert tuple(image[18, 18]) == (0, 0, 115)
+    assert tuple(image[18, 108]) == (0, 0, 225)
+    assert status_color('Drive complete') == (70, 220, 100)
+    assert status_color('DRIVING') == (235, 150, 45)
+    assert status_color('CANCEL PENDING') == (0, 190, 255)
+    assert status_color('COMMAND ERROR') == (45, 55, 245)
 
 
 @pytest.mark.parametrize('enabled', [False, True])

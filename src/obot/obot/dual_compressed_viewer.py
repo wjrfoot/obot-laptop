@@ -24,7 +24,10 @@ from std_msgs.msg import Float32, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .camera_controls import control_metrics, fit_text, push_button as _push_button
+from .camera_controls import (
+    button_text_width, control_metrics, control_strip_height, fit_text,
+    push_button as _push_button, status_color,
+)
 from .camera_dashboard import render_dashboard
 from .camera_lidar import (
     center_distance, corridor_distances, corridor_obstacle_blobs, LidarConfig,
@@ -464,18 +467,32 @@ def maximize_window(name):
     return False
 
 
-def display_sized_image(image, window_name):
-    """Scale the composite to the displayed image area before drawing text."""
-    _, _, width, height = cv2.getWindowImageRect(window_name)
-    if width <= 0 or height <= 0:
-        return image
+def fit_image_to_window(image, width, height):
+    """Fit an image without distortion; OpenCV handles window letterboxing."""
     image_h, image_w = image.shape[:2]
+    if width <= 0 or height <= 0:
+        return image, (0, 0), (image_w, image_h)
     factor = min(width / image_w, height / image_h)
-    if factor == 1:
-        return image
     size = (max(1, round(image_w * factor)),
             max(1, round(image_h * factor)))
-    return cv2.resize(image, size, interpolation=cv2.INTER_LINEAR)
+    resized = (image if size == (image_w, image_h) else
+               cv2.resize(image, size, interpolation=cv2.INTER_LINEAR))
+    # Padding here would change the image aspect ratio used by Qt's next
+    # getWindowImageRect(), locking the view to the initial window geometry.
+    return resized, (0, 0), size
+
+
+def display_image_in_window(image, window_name):
+    """Fit an image to its drawable window area without cropping."""
+    _, _, width, height = cv2.getWindowImageRect(window_name)
+    if width <= 0 or height <= 0:
+        return image, (0, 0), (image.shape[1], image.shape[0])
+    return fit_image_to_window(image, width, height)
+
+
+def display_sized_image(image, window_name):
+    """Compatibility wrapper returning only the fitted display image."""
+    return display_image_in_window(image, window_name)[0]
 
 
 def directional_speeds(selected, settings):
@@ -607,7 +624,7 @@ class DualCompressedViewer(Node):
         self.declare_parameter('window_left', 'Front Camera')
         self.declare_parameter('window_right', 'Rear Camera')
         self.declare_parameter('show_side_by_side', True)
-        self.declare_parameter('combined_window', 'OBot Cameras')
+        self.declare_parameter('combined_window', 'USDA Spraybot Control Panel')
         self.declare_parameter('max_display_hz', 30.0)
         self.declare_parameter('waitkey_ms', 1)
 
@@ -784,7 +801,10 @@ class DualCompressedViewer(Node):
                 'containing obot_valve_interfaces before starting the viewer')
         self.front_display_size = None
         self.front_native_size = None
+        self._front_display_origin = (0, 0)
+        self._composite_offset = (0, 0)
         self._control_bottom = 0
+        self._hovered_button = None
 
         # Latest decoded camera images.
         self.last_left = None
@@ -1453,77 +1473,137 @@ class DualCompressedViewer(Node):
             if self._click_request('STATUS'):
                 self._click_last_status = time.monotonic()
 
-    def _click_drive_buttons(self, canvas, front_w, front_h):
-        """Draw motion controls in the first two panels below the camera."""
+    def _motion_feedback(self):
+        telemetry = getattr(self, 'telemetry', None)
+        return telemetry.snapshot() if telemetry is not None else {}
+
+    def _motion_is_active(self, data=None):
+        data = self._motion_feedback() if data is None else data
+        if (getattr(self, 'click_state', 'idle') in
+                ('turning', 'driving', 'stopping')
+                or getattr(self, '_manual_button', None)
+                or getattr(self, '_manual_owned', False)):
+            return True
+        for key in ('command', 'actual'):
+            twist = data.get(key)
+            if twist is not None and (abs(twist[0]) > 0.02 or abs(twist[1]) > 0.03):
+                return True
+        telemetry_ready = all(data.get(key) is not None
+                              for key in ('command', 'actual', 'position'))
+        watchdog_ready = data.get('health') == 'NORMAL'
+        client = getattr(self, '_click_client', None)
+        service_ready = client is not None and client.service_is_ready()
+        return not (telemetry_ready and watchdog_ready and service_ready)
+
+    def _direction_is_active(self, name, data):
+        if (getattr(self, '_manual_owned', False)
+                and getattr(self, '_manual_button', None) == name):
+            return True
+        vector = {'FORWARD': (1, 0), 'REVERSE': (-1, 0),
+                  'LEFT': (0, 1), 'RIGHT': (0, -1)}[name]
+        for key in ('command', 'actual'):
+            twist = data.get(key)
+            if twist is None:
+                continue
+            if vector[0] and twist[0] * vector[0] > 0.02:
+                return True
+            if vector[1] and twist[1] * vector[1] > 0.03:
+                return True
+        return False
+
+    def _click_drive_buttons(self, canvas, front_w, front_h, origin=(0, 0)):
+        """Draw content-sized motion controls below the front camera."""
         self._click_button_hits = {}
         self._directional_hits = {}
         self._fixed_go_hits = {}
-        w = min(front_w, canvas.shape[1])
-        top = front_h
+        ox, oy = origin
+        w = min(front_w, canvas.shape[1] - ox)
+        top = oy + front_h
         h = canvas.shape[0] - top
         if w < 300 or h < 75:
             return
-        first, second = w // 3, 2 * w // 3
-        cv2.rectangle(canvas, (0, top), (w - 1, top + h - 1), (30, 30, 30), -1)
+        first, second = ox + w // 3, ox + 2 * w // 3
+        cv2.rectangle(canvas, (ox, top), (ox + w - 1, top + h - 1), (30, 30, 30), -1)
         for x in (first, second):
             cv2.line(canvas, (x, top), (x, top + h - 1), (130, 130, 130), 1)
-        margin, gap, header, button_h = control_metrics(first, h)
+        panel_w = first - ox
+        margin, gap, header, button_h = control_metrics(panel_w, h)
         row_top = top + header
-        fit_text(canvas, 'CLICK-TO-DRIVE', (margin, top, first - margin, row_top))
+        fit_text(canvas, 'CLICK TO ADVANCE',
+                 (ox + margin, top, first - margin, row_top),
+                 scale=0.68, thickness=2)
         angle = '--'
         if self.selected_target.status != 'idle':
             angle = f'{self.selected_target.bearing_deg:+.0f} deg'
-        left, right = margin, first - margin
-        mid = (left + right) // 2
-        turn_box = (left, row_top, mid - gap, row_top + button_h)
-        stop_box = (mid, row_top, right, row_top + button_h)
+        left, right = ox + margin, first - margin
+        available = right - left
+        turn_w = button_text_width('TURN', button_h, max(1, available // 2 - gap))
+        stop_w = button_text_width('STOP', button_h, max(1, available // 2 - gap))
+        group_w = turn_w + gap + stop_w
+        group_left = left + max(0, (available - group_w) // 2)
+        turn_box = (group_left, row_top, group_left + turn_w, row_top + button_h)
+        stop_left = turn_box[2] + gap
+        stop_box = (stop_left, row_top, stop_left + stop_w, row_top + button_h)
         can_turn = (self.selected_target.status in ('selected', 'tracking')
                     and self.click_state == 'selected')
+        data = self._motion_feedback()
+        turn_active = (self.click_state == 'turning'
+                       and getattr(self, '_active_go', None) is None)
         _push_button(canvas, turn_box, 'TURN', enabled=can_turn or self.click_state == 'turning',
-                     active=self.click_state == 'turning', pressed=self._pressed_click == 'TURN')
-        _push_button(canvas, stop_box, 'STOP', pressed=self._pressed_click == 'STOP')
+                     active=turn_active,
+                     hovered=getattr(self, '_hovered_button', None) == ('click', 'TURN'),
+                     pressed=self._pressed_click == 'TURN')
+        _push_button(canvas, stop_box, 'STOP', stop=True,
+                     stop_active=self._motion_is_active(data),
+                     hovered=getattr(self, '_hovered_button', None) == ('click', 'STOP'),
+                     pressed=self._pressed_click == 'STOP')
         self._click_button_hits['TURN'] = turn_box
         self._click_button_hits['STOP'] = stop_box
         can_go = self.click_state in ('idle', 'selected', 'ready')
         go_enabled = can_go and (self.click_state == 'selected'
                                  or self._go_distance_from_lidar() is not None)
         go_y = row_top + button_h + gap
-        go_width = right - left
-        usable = go_width - 2 * gap
-        fixed_width = 3 * usable // 10
-        go_box = (left + 2 * fixed_width + 2 * gap, go_y, right, go_y + button_h)
+        labels = (('2', 'GO-2'), ('4', 'GO-4'), ('GO', self._go_button_text()))
+        go_maximum = max(1, (available - 2 * gap) // 3)
+        widths = [button_text_width(label, button_h, go_maximum)
+                  for _, label in labels]
+        group_w = sum(widths) + 2 * gap
+        cursor = left + max(0, (available - group_w) // 2)
         active_go = self.click_state in ('turning', 'driving') and self._active_go == 'GO'
-        _push_button(canvas, go_box, self._go_button_text(),
-                     enabled=go_enabled or active_go, primary=True,
-                     active=active_go, pressed=self._pressed_click == 'GO')
-        self._click_button_hits['GO'] = go_box
-        for index, (label, amount) in enumerate((('GO-2', 2), ('GO-4', 4))):
-            bx0 = left + index * (fixed_width + gap)
-            bx1 = bx0 + fixed_width
-            box = (bx0, go_y, bx1, go_y + button_h)
-            active = self.click_state in ('turning', 'driving') and self._active_go == str(amount)
-            _push_button(canvas, box, label, enabled=can_go or active, active=active,
-                         pressed=self._pressed_click == str(amount))
-            self._fixed_go_hits[str(amount)] = box
+        for (key, label), width in zip(labels, widths):
+            box = (cursor, go_y, cursor + width, go_y + button_h)
+            hovered = getattr(self, '_hovered_button', None) == ('click', key)
+            if key == 'GO':
+                _push_button(canvas, box, label, enabled=go_enabled or active_go,
+                             primary=True, active=active_go, hovered=hovered,
+                             pressed=self._pressed_click == key)
+                self._click_button_hits[key] = box
+            else:
+                active = (self.click_state in ('turning', 'driving')
+                          and self._active_go == key)
+                _push_button(canvas, box, label, enabled=can_go or active,
+                             active=active, hovered=hovered,
+                             pressed=self._pressed_click == key)
+                self._fixed_go_hits[key] = box
+            cursor += width + gap
+
         info_y = go_y + button_h + gap
         info_bottom = top + h - margin
-        info_h = max(1, min(20, (info_bottom - info_y) // 4))
-        cv2.rectangle(canvas, (left, info_y),
-                      (right - 1, min(info_bottom, info_y + 4 * info_h) - 1),
-                      (90, 90, 90), 1)
+        info_h = max(1, (info_bottom - info_y) // 4)
+        cv2.rectangle(canvas, (left, info_y), (right - 1, info_bottom - 1),
+                      (75, 75, 75), 1)
         tracking = ' TRACK LOST' if self.selected_target.status == 'lost' else ''
         direction = (' RIGHT' if self.selected_target.bearing_deg > 0 else ' LEFT'
                      ) if self.selected_target.status != 'idle' else ''
         fit_text(canvas, 'Target: ' + angle + direction + tracking,
-                 (left, info_y, right, info_y + info_h), scale=0.55)
+                 (left, info_y, right, info_y + info_h), scale=0.68, thickness=2)
         remaining = self._go_remaining_m() if self.click_state == 'driving' else None
         message = (f'Remaining {display_linear(remaining, self.operator_units):.1f} '
                    f'{self.operator_units}' if remaining is not None else self.click_message)
-        words = message.split()
         lines = ['']
-        for word in words:
+        for word in message.split():
             candidate = (lines[-1] + ' ' + word).strip()
-            width = cv2.getTextSize(candidate, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)[0][0]
+            width = cv2.getTextSize(candidate, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)[0][0]
             if width > right - left - 8 and lines[-1] and len(lines) < 3:
                 lines.append(word)
             else:
@@ -1531,13 +1611,14 @@ class DualCompressedViewer(Node):
         for index, line in enumerate(lines):
             y0 = info_y + (index + 1) * info_h
             y1 = min(info_bottom, y0 + info_h)
-            fit_text(canvas, line, (left, y0, right, y1), (0, 255, 255), scale=0.48)
+            fit_text(canvas, line, (left, y0, right, y1),
+                     status_color(message), scale=0.66, thickness=2)
 
         actual, _ = directional_speeds(self.directional_speed, self.directional_settings)
         speed_label = f'{display_linear(actual, self.operator_units):.2f} {self.operator_units}/s'
-        fit_text(canvas, f'DIRECTIONAL  {speed_label}',
-                 (first + margin, top, second - margin, row_top))
         dleft, dright = first + margin, second - margin
+        fit_text(canvas, f'DIRECTIONAL  {speed_label}',
+                 (dleft, top, dright, row_top), scale=0.58)
         dw = dright - dleft
         for key, col, row, vx, vy in (
                 ('FORWARD', 1, 0, 0, -1), ('LEFT', 0, 1, -1, 0),
@@ -1546,21 +1627,36 @@ class DualCompressedViewer(Node):
             bx1 = dleft + (col + 1) * dw // 3 - gap
             by = row_top + row * (button_h + gap)
             box = (bx0, by, bx1, by + button_h)
-            _push_button(canvas, box, '', enabled=True)
+            _push_button(
+                canvas, box, '', active=self._direction_is_active(key, data),
+                hovered=getattr(self, '_hovered_button', None) == ('direction', key),
+                pressed=getattr(self, '_manual_button', None) == key)
             self._directional_hits[key] = box
             cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
             length = min(12, button_h // 3, (bx1 - bx0) // 3)
             cv2.arrowedLine(canvas, (cx - length * vx, cy - length * vy),
                             (cx + length * vx, cy + length * vy),
                             (240, 240, 240), 3, cv2.LINE_AA, tipLength=0.45)
-        speed_top = row_top + 3 * (button_h + gap)
-        for index, name in enumerate(('SLOW', 'MEDIUM', 'FAST')):
-            bx0 = dleft + index * dw // 3
-            bx1 = dleft + (index + 1) * dw // 3 - (gap if index < 2 else 0)
-            box = (bx0, speed_top, bx1, speed_top + button_h)
+
+        speed_heading_top = row_top + 3 * button_h + 2 * gap + max(3, gap)
+        speed_heading_height = max(12, header - 2)
+        fit_text(canvas, 'SPEED SELECT',
+                 (dleft, speed_heading_top,
+                  dright, speed_heading_top + speed_heading_height),
+                 scale=0.52, thickness=2)
+        speed_top = speed_heading_top + speed_heading_height + gap
+        maximum = (dw - 2 * gap) // 3
+        widths = [button_text_width(name, button_h, maximum)
+                  for name in ('SLOW', 'MEDIUM', 'FAST')]
+        group_w = sum(widths) + 2 * gap
+        cursor = dleft + max(0, (dw - group_w) // 2)
+        for name, width in zip(('SLOW', 'MEDIUM', 'FAST'), widths):
+            box = (cursor, speed_top, cursor + width, speed_top + button_h)
             _push_button(canvas, box, name, enabled=True,
-                         active=(name == self.selected_speed_preset))
+                         selected=(name == self.selected_speed_preset),
+                         hovered=getattr(self, '_hovered_button', None) == ('direction', name))
             self._directional_hits[name] = box
+            cursor += width + gap
 
     def _click_handle_button(self, x, y):
         for name, (x0, y0, x1, y1) in self._click_button_hits.items():
@@ -1587,10 +1683,14 @@ class DualCompressedViewer(Node):
 
         display_w, display_h = self.front_display_size
         native_w, native_h = self.front_native_size
+        origin_x, origin_y = getattr(self, '_front_display_origin', (0, 0))
 
-        if not (0 <= x < display_w and 0 <= y < display_h):
+        if not (origin_x <= x < origin_x + display_w
+                and origin_y <= y < origin_y + display_h):
             return
 
+        x -= origin_x
+        y -= origin_y
         # Map the displayed image back to the camera's native pixels.
         pixel_x = (x + 0.5) * native_w / display_w - 0.5
         pixel_y = (y + 0.5) * native_h / display_h - 0.5
@@ -1689,13 +1789,42 @@ class DualCompressedViewer(Node):
                 state='UNKNOWN', active=False, remaining=None,
                 message='DEPENDENCY MISSING',
                 durations={'circle': None, 'square': None, 'triangle': None})
+        origin_x, origin_y = getattr(self, '_front_display_origin', (0, 0))
+        front_w, front_h = self.front_display_size
+        control_bottom = getattr(self, '_control_bottom', canvas.shape[0])
+        hover = getattr(self, '_hovered_button', None)
         self._spray_panel, self._spray_hits = draw_spray_panel(
-            canvas, (2 * self.front_display_size[0] // 3, self.front_display_size[1],
-                     self.front_display_size[0], canvas.shape[0]),
-            snapshot, available=self.spray is not None)
+            canvas, (origin_x + 2 * front_w // 3, origin_y + front_h,
+                     origin_x + front_w, control_bottom),
+            snapshot, available=self.spray is not None,
+            hovered=hover[1] if hover and hover[0] == 'spray' else None)
+
+    def _update_hover(self, x, y):
+        hovered = None
+        groups = (
+            ('click', getattr(self, '_click_button_hits', {})),
+            ('click', getattr(self, '_fixed_go_hits', {})),
+            ('direction', getattr(self, '_directional_hits', {})),
+            ('spray', getattr(self, '_spray_hits', {})),
+        )
+        for group, hits in groups:
+            for name, box in hits.items():
+                if box[0] <= x < box[2] and box[1] <= y < box[3]:
+                    hovered = (group, name)
+                    break
+            if hovered:
+                break
+        if hovered is None:
+            px, py = getattr(self, '_panel_origin', (0, 0))
+            for name, box in getattr(self, '_panel_hits', {}).items():
+                if px + box[0] <= x < px + box[2] and py + box[1] <= y < py + box[3]:
+                    hovered = ('dashboard', name)
+                    break
+        self._hovered_button = hovered
 
     def _on_front_mouse(self, event, x, y, _flags, _userdata):
         """Mouse callback for the separate front-camera window."""
+        self._update_hover(x, y)
         self._track_click_press(event, x, y)
         if self._handle_motion_mouse(event, x, y, _flags):
             return
@@ -1709,6 +1838,7 @@ class DualCompressedViewer(Node):
                 self._select_front_target(x, y)
 
     def _on_mouse(self, event, x, y, _flags, _userdata):
+        self._update_hover(x, y)
         self._track_click_press(event, x, y)
         if self._handle_motion_mouse(event, x, y, _flags):
             return
@@ -1720,10 +1850,12 @@ class DualCompressedViewer(Node):
         # Front-camera clicks select targets.
         if self.front_display_size is not None:
             fw, fh = self.front_display_size
-            if 0 <= x < fw and fh <= y < self._control_bottom:
+            ox, oy = getattr(self, '_front_display_origin', (0, 0))
+            if (ox <= x < ox + fw
+                    and oy + fh <= y < self._control_bottom):
                 self._click_handle_button(x, y)
                 return
-            if 0 <= x < fw and 0 <= y < fh:
+            if (ox <= x < ox + fw and oy <= y < oy + fh):
                 if not self._click_handle_button(x, y):
                     self._select_front_target(x, y)
                 return
@@ -1731,6 +1863,7 @@ class DualCompressedViewer(Node):
         self._on_dashboard_mouse(x, y)
 
     def _on_rear_mouse(self, event, x, y, _flags, _userdata):
+        self._update_hover(x, y)
         if event == cv2.EVENT_LBUTTONUP:
             self._on_dashboard_mouse(x, y)
 
@@ -1755,9 +1888,65 @@ class DualCompressedViewer(Node):
                 self._panel_time = 0.0
                 return
 
-    def _draw_dashboard(self, canvas, x, y):
-        panel_height = canvas.shape[0] - y
-        panel_width = canvas.shape[1] - x
+    def _operating_status(self, data):
+        activities = []
+        if self.click_state == 'stopping':
+            activities.append('STOPPING')
+        elif self.click_state == 'turning':
+            activities.append('TURNING')
+        elif self.click_state == 'driving':
+            activities.append('DRIVING')
+        elif getattr(self, '_manual_button', None):
+            activities.append(
+                'DRIVING' if self._manual_button in ('FORWARD', 'REVERSE')
+                else 'TURNING')
+
+        measured = []
+        for key in ('command', 'actual'):
+            value = data.get(key)
+            if value is not None:
+                measured.append(value)
+        if measured:
+            linear = any(abs(value[0]) > 0.02 for value in measured)
+            angular = any(abs(value[1]) > 0.03 for value in measured)
+            if linear and 'DRIVING' not in activities:
+                activities.append('DRIVING')
+            if angular and 'TURNING' not in activities:
+                activities.append('TURNING')
+
+        spray = getattr(self, 'spray', None)
+        spray_snapshot = spray.snapshot() if spray is not None else None
+        if (spray_snapshot is not None
+                and (spray_snapshot.active or spray_snapshot.state == 'OPEN')):
+            activities.append('SPRAYING')
+
+        health = data.get('health')
+        if health == 'FAULT':
+            activities.append('WATCHDOG FAULT')
+        elif health == 'RECOVERING':
+            activities.append('WATCHDOG RECOVERING')
+
+        communication_ready = (
+            all(data.get(key) is not None for key in ('command', 'actual', 'position'))
+            and health == 'NORMAL'
+            and spray_snapshot is not None
+            and spray_snapshot.state in ('OPEN', 'CLOSED')
+            and getattr(self, '_click_client', None) is not None
+            and self._click_client.service_is_ready())
+        if not communication_ready:
+            activities.append('COMMUNICATION LOST')
+        if activities:
+            return ' · '.join(dict.fromkeys(activities))
+        if any(token in getattr(self, 'click_message', '').upper()
+               for token in ('COMPLETE', 'CLEARED')):
+            return 'MOTION COMPLETE'
+        return 'READY' if communication_ready else 'COMMUNICATION LOST'
+
+    def _draw_dashboard(self, canvas, x, y, width=None, bottom=None):
+        panel_bottom = canvas.shape[0] if bottom is None else min(bottom, canvas.shape[0])
+        panel_height = panel_bottom - y
+        panel_width = (canvas.shape[1] - x if width is None
+                       else min(width, canvas.shape[1] - x))
         if panel_height <= 0 or panel_width <= 0:
             return
         now = time.monotonic()
@@ -1767,10 +1956,13 @@ class DualCompressedViewer(Node):
             data = self.telemetry.snapshot()
             data['source_menu'] = self._source_menu
             data['units'] = self.operator_units
+            data['operating_status'] = self._operating_status(data)
+            hovered = getattr(self, '_hovered_button', None)
+            data['hovered_button'] = hovered[1] if hovered and hovered[0] == 'dashboard' else None
             self._panel, self._panel_hits = render_dashboard(
                 panel_width, panel_height, data)
             self._panel_time = now
-        canvas[y:, x:] = self._panel
+        canvas[y:panel_bottom, x:x + panel_width] = self._panel
         self._panel_origin = (x, y)
 
     @staticmethod
@@ -1895,6 +2087,7 @@ class DualCompressedViewer(Node):
             right, box_w, box_h = scale_rear(
                 right, left.shape[1], left.shape[0],
                 self.overlay.rear_scale)
+            control_h = control_strip_height(left.shape[1], left.shape[0])
             if self.telemetry:
                 right_canvas = np.zeros(
                     (max(left.shape[0], box_h), box_w, 3), dtype=np.uint8)
@@ -1903,13 +2096,20 @@ class DualCompressedViewer(Node):
                     cv2.namedWindow(self.window_right, cv2.WINDOW_NORMAL)
                     cv2.setMouseCallback(self.window_right, self._on_rear_mouse)
                     self._rear_window_ready = True
-                right_canvas = display_sized_image(right_canvas, self.window_right)
-                panel_y = round(box_h * right_canvas.shape[0] / max(left.shape[0], box_h))
-                self._draw_dashboard(right_canvas, 0, panel_y)
+                right_canvas, right_offset, right_size = display_image_in_window(
+                    right_canvas, self.window_right)
+                right_scale = right_size[1] / max(left.shape[0], box_h)
+                panel_y = right_offset[1] + round(box_h * right_scale)
+                panel_bottom = right_offset[1] + right_size[1]
+                self._panel_origin = (right_offset[0], panel_y)
+                self._draw_dashboard(
+                    right_canvas, right_offset[0], panel_y, width=right_size[0],
+                    bottom=panel_bottom)
                 right = right_canvas
 
             self.front_display_size = (left.shape[1], left.shape[0])
-            left = np.pad(left, ((0, max(1, round(left.shape[0] / 3))), (0, 0), (0, 0)))
+            self._front_display_origin = (0, 0)
+            left = np.pad(left, ((0, control_h), (0, 0), (0, 0)))
             self._control_bottom = left.shape[0]
             cv2.setMouseCallback(
                 self.window_left, self._on_front_mouse
@@ -1937,8 +2137,11 @@ class DualCompressedViewer(Node):
 
             return
 
+        front_h, front_w = left.shape[:2]
+        control_h = control_strip_height(front_w, front_h)
         combo = compose(left, right, 0.5)
-        combo = np.pad(combo, ((0, max(1, round(left.shape[0] / 3))), (0, 0), (0, 0)))
+        combo = np.pad(combo, ((0, control_h), (0, 0), (0, 0)))
+        source_h, source_w = combo.shape[:2]
         # IMPORTANT:
         # Check whether the window was closed BEFORE imshow().
         # Calling imshow() first would recreate a closed window.
@@ -1963,26 +2166,31 @@ class DualCompressedViewer(Node):
 
             self._window_sized = True
 
-        original_combo_h = combo.shape[0]
-
-        combo = display_sized_image(combo, self.combined_window)
+        combo, offset, display_size = display_image_in_window(
+            combo, self.combined_window)
+        scale_x = display_size[0] / source_w
+        scale_y = display_size[1] / source_h
+        self._composite_offset = offset
         if self.telemetry:
-            fh, fw = left.shape[:2]
-            panel_x = round(fw * combo.shape[0] / original_combo_h)
-            panel_top = round(fh * 0.5 * combo.shape[0] / original_combo_h)
-            self._draw_dashboard(combo, panel_x, panel_top)
+            front_display_w = round(front_w * scale_x)
+            panel_x = offset[0] + front_display_w
+            panel_top = offset[1] + round(front_h * 0.5 * scale_y)
+            panel_width = max(1, round(front_w * 0.5 * scale_x))
+            panel_bottom = offset[1] + round(source_h * scale_y)
+            self._draw_dashboard(
+                combo, panel_x, panel_top, width=panel_width, bottom=panel_bottom)
 
-        # OpenCV mouse coordinates refer to the displayed image.
-        # Convert the front-camera region using the composite scale.
         native_front_w, native_front_h = self.front_native_size
         self.front_display_size = (
-            round(native_front_w * combo.shape[0] / original_combo_h),
-            round(native_front_h * combo.shape[0] / original_combo_h)
+            round(native_front_w * scale_x),
+            round(native_front_h * scale_y)
         )
-        self._control_bottom = combo.shape[0]
+        self._front_display_origin = offset
+        self._control_bottom = offset[1] + self.front_display_size[1] + round(control_h * scale_y)
 
         self._click_poll()
-        self._click_drive_buttons(combo, *self.front_display_size)
+        self._click_drive_buttons(
+            combo, *self.front_display_size, origin=self._front_display_origin)
         self._draw_spray(combo)
         cv2.imshow(
             self.combined_window,

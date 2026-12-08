@@ -67,13 +67,59 @@ Point-and-click/point-and-turn is the preferred manual operating interface.
 Operational testing found tank steering less satisfactory than anticipated;
 the PS4 remains available as an optional alternative.
 
-The strip beneath the front camera contains three panels: click-to-drive,
-directional hold-to-move, and spray controls. It occupies approximately one
-quarter of the interface height, leaving the remaining space for the cameras.
-In the combined view the right column is half the front-camera width; the rear
-camera fits in its upper half-height region, with telemetry below it. The
-composite is scaled uniformly to fit the window. `rear_scale` still controls
-the rear-camera size in separate-window mode.
+The combined application window is titled **USDA Spraybot Control Panel**.
+The front camera is the primary view; its aspect ratio is preserved. The right
+column is half the displayed front-camera width, with the rear camera in its
+upper half-height region and telemetry below. The entire composite is uniformly
+scaled to fit the available window. OpenCV/Qt handles window letterboxing and
+reports mouse coordinates relative to the displayed image. `rear_scale` still
+controls rear-camera size in
+separate-window mode.
+
+The compact lower strip retains three panels: **CLICK TO ADVANCE**, directional
+hold-to-move, and spray. At the representative 640x480 camera input, the strip
+uses the minimum practical 125-pixel height (about 21% of the combined
+composite); it scales with the window rather than stretching telemetry or
+distorting camera images. Controls are filled, rounded, and sized to their
+labels where practical.
+
+Available controls are neutral gray, hover is lighter, and pressed controls
+appear recessed. The active motion command is blue; the selected SLOW, MEDIUM,
+or FAST preset is green and is distinct from an active motion command. STOP
+buttons remain enabled and red: subdued red while idle, bright red while
+motion or spray is active, stopping, cancelling, or not confirmed idle because
+feedback/communication is unavailable. Result messages use green for
+completion, blue for progress, amber for cancellation/waiting, and red for
+errors. Text remains available alongside color.
+
+The telemetry column begins with the project identification and
+**SPACEBAR — STOP ALL**, followed by operating and watchdog status, position and
+heading, DC bus voltage, commanded/actual motion, wheel RPM, and the position
+source selector. **RESET ORIGIN** and **CLEAR PATH** remain at the bottom.
+**READY** requires fresh motion and spray feedback, normal watchdog health, and
+a ready ClickDrive service; stale or missing feedback is shown as
+**COMMUNICATION LOST**, not as confirmation that the robot is stopped.
+
+With the viewer focused, the spacebar cancels viewer motion and requests
+cancellation of all accepted spray goals, including goals from other clients.
+This software stop is not a hardware emergency stop and cannot guarantee a
+stop over a failed network. The visible front/rear orientation and calibrated
+overlays are drawn in camera coordinates before the composite is resized.
+OpenCV/Qt maps mouse events through its window letterboxing to image coordinates;
+the viewer then maps them back to native front-camera pixels. Clicks outside the
+image cannot select a target.
+These presentation changes do not alter camera calibration or motion geometry.
+
+The UI regression tests cover project/panel labels, telemetry visibility and
+layout, multiple window sizes, camera aspect ratio and letterbox offsets,
+native-pixel target selection, out-of-image clicks, button hitboxes and active
+states, spray STOP warnings, and READY status with stale feedback. They use
+mocked or synthetic inputs and do not send physical motion or spray commands.
+
+Representative simulated-feed render at 1854x1011:
+
+![view2cams UI preview with synthetic camera feeds](doc/view2cams-ui-preview.png)
+
 Releasing a
 direction, moving outside its button, or losing window focus requests a stop.
 A directional press cancels the current click motion and waits for

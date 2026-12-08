@@ -12,7 +12,9 @@ from rclpy.action import ActionClient
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool
 
-from .camera_controls import control_metrics, fit_text, push_button
+from .camera_controls import (
+    button_text_width, control_metrics, fit_text, push_button, status_color,
+)
 
 
 MODE_NAMES = ('circle', 'square', 'triangle')
@@ -31,6 +33,7 @@ class SpraySnapshot:
     remaining: float | None
     message: str
     durations: dict[str, float | None]
+    active_mode: str | None = None
 
 
 class SprayControl:
@@ -54,6 +57,7 @@ class SprayControl:
         self.valve_open = None
         self.state_time = None
         self.active = False
+        self.active_mode = None
         self.goal_handle = None
         self.cancel_pending = False
         self.cancel_requested = False
@@ -145,7 +149,8 @@ class SprayControl:
             remaining = self.remaining if feedback_fresh else None
             return SpraySnapshot(
                 state=state, active=self.active, remaining=remaining,
-                message=message, durations=dict(self.durations))
+                message=message, durations=dict(self.durations),
+                active_mode=self.active_mode)
 
     def start(self, mode):
         if mode not in (0, 1, 2):
@@ -170,6 +175,7 @@ class SprayControl:
             self.generation += 1
             generation = self.generation
             self.active = True
+            self.active_mode = mode_name
             self.goal_handle = None
             self.cancel_pending = False
             self.cancel_requested = False
@@ -234,6 +240,7 @@ class SprayControl:
                 return
             if not handle.accepted:
                 self.active = False
+                self.active_mode = None
                 self.cancel_pending = False
                 self.message = 'GOAL REJECTED'
                 return
@@ -296,6 +303,7 @@ class SprayControl:
                 self.node.get_logger().error(f'Spray result failed: {exc}')
                 return
             self.active = False
+            self.active_mode = None
             self.goal_handle = None
             self.cancel_pending = False
             self.cancel_requested = False
@@ -310,7 +318,8 @@ class SprayControl:
                     f'Spray action failed: {result.result.message}')
 
 
-def draw_spray_panel(canvas, panel, snapshot: SpraySnapshot, available=True):
+def draw_spray_panel(canvas, panel, snapshot: SpraySnapshot, available=True,
+                     hovered=None):
     """Draw the spray controls and return panel and button hitboxes."""
     x0, y0, x1, y1 = panel
     w, h = x1 - x0, y1 - y0
@@ -322,19 +331,37 @@ def draw_spray_panel(canvas, panel, snapshot: SpraySnapshot, available=True):
     hits = {}
     left, right = x0 + margin, x1 - margin
     by = y0 + header
+    labels = []
     for index, name in enumerate(('square', 'circle', 'triangle')):
-        bx0 = left + index * (right - left) // 3
-        bx1 = left + (index + 1) * (right - left) // 3 - gap
-        hits[name] = (bx0, by, bx1, by + button_h)
         duration = snapshot.durations.get(name)
-        enabled = available and not snapshot.active and duration is not None and duration > 0.0
+        enabled = (available and duration is not None and duration > 0.0
+                   and (not snapshot.active or snapshot.active_mode == name))
         label = '--' if duration is None else f'{duration:.1f}s'
-        push_button(canvas, hits[name], label, enabled=enabled)
+        labels.append((name, label, enabled))
+    available_width = right - left
+    maximum = max(1, (available_width - 2 * gap) // 3)
+    widths = [button_text_width(label, button_h, maximum)
+              for _, label, _ in labels]
+    total_width = sum(widths) + gap * (len(widths) - 1)
+    cursor = max(left, left + (available_width - total_width) // 2)
+    for (name, label, enabled), width in zip(labels, widths):
+        hits[name] = (cursor, by, cursor + width, by + button_h)
+        push_button(canvas, hits[name], label, enabled=enabled,
+                    active=snapshot.active_mode == name,
+                    hovered=hovered == name)
+        cursor += width + gap
     stop_y = by + button_h + gap
-    hits['cancel'] = (left, stop_y, right - gap, stop_y + button_h)
-    push_button(canvas, hits['cancel'], 'STOP', enabled=available and snapshot.active)
+    stop_width = button_text_width('STOP', button_h, available_width)
+    stop_left = left + (available_width - stop_width) // 2
+    hits['cancel'] = (stop_left, stop_y, stop_left + stop_width, stop_y + button_h)
+    push_button(canvas, hits['cancel'], 'STOP', stop=True,
+                stop_active=(snapshot.active
+                             or snapshot.state == 'UNKNOWN'
+                             or any(token in snapshot.message.upper()
+                                    for token in ('CANCEL', 'UNAVAILABLE', 'UNKNOWN'))),
+                hovered=hovered == 'cancel', enabled=True)
     detail = f'{snapshot.remaining:.1f}s ' if snapshot.remaining is not None else ''
     detail += snapshot.message
     fit_text(canvas, detail, (left, stop_y + button_h + gap, right, y1 - margin),
-             (0, 220, 255), scale=0.55)
+             status_color(snapshot.message), scale=0.72, thickness=2)
     return panel, hits

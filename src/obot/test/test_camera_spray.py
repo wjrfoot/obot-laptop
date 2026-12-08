@@ -295,8 +295,10 @@ def test_spray_click_does_not_select_camera_target(handler):
         _track_click_press=Mock(),
         _click_handle_button=Mock(), _select_front_target=Mock(),
         _on_dashboard_mouse=Mock(), front_display_size=(640, 480),
-        _directional_hits={})
+        _directional_hits={}, _click_button_hits={}, _fixed_go_hits={},
+        _panel_hits={}, _panel_origin=(0, 0))
     viewer._handle_spray_mouse = DualCompressedViewer._handle_spray_mouse.__get__(viewer)
+    viewer._update_hover = DualCompressedViewer._update_hover.__get__(viewer)
     x, y = hits['square'][:2]
     callback = getattr(DualCompressedViewer, handler)
     callback(viewer, cv2.EVENT_LBUTTONDOWN, x + 3, y + 3, 0, None)
@@ -404,6 +406,25 @@ def test_panel_draws_duration_labels_and_disable_state(monkeypatch):
     enabled = hits['square']
     assert tuple(image[disabled[1] + 4, disabled[0] + 4]) == (80, 80, 80)
     assert tuple(image[enabled[1] + 4, enabled[0] + 4]) != (80, 80, 80)
+
+
+def test_spray_active_command_and_stop_warning_states():
+    durations = {'circle': 4.0, 'square': 2.0, 'triangle': 0.0}
+    active_image = np.zeros((720, 640, 3), dtype=np.uint8)
+    _, active_hits = draw_spray_panel(
+        active_image, (426, 480, 640, 720),
+        SpraySnapshot('OPEN', True, 1.0, 'REQUESTING', durations, 'square'))
+    square = active_hits['square']
+    stop = active_hits['cancel']
+    assert tuple(active_image[square[1] + 8, square[0] + 8]) == (210, 105, 25)
+    assert tuple(active_image[stop[1] + 8, stop[0] + 8]) == (0, 0, 225)
+
+    unknown_image = np.zeros_like(active_image)
+    _, unknown_hits = draw_spray_panel(
+        unknown_image, (426, 480, 640, 720),
+        SpraySnapshot('UNKNOWN', False, None, 'SERVER UNAVAILABLE', durations))
+    stop = unknown_hits['cancel']
+    assert tuple(unknown_image[stop[1] + 8, stop[0] + 8]) == (0, 0, 225)
 
 
 def test_mouse_clicks_ignore_disabled_mode_and_allow_enabled():

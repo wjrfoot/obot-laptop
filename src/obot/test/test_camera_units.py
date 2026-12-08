@@ -23,8 +23,8 @@ def test_reject_unknown_units():
 
 
 @pytest.mark.parametrize(('units', 'speed', 'position'), [
-    ('m', 'm/s   +1.00  +0.50', 'X +1.00 m  Y +2.00 m'),
-    ('ft', 'ft/s   +3.28  +1.64', 'X +3.28 ft  Y +6.56 ft'),
+    ('m', 'LINEAR  +1.00 / +0.50 m/s', 'X +1.00 m   Y +2.00 m'),
+    ('ft', 'LINEAR  +3.28 / +1.64 ft/s', 'X +3.28 ft   Y +6.56 ft'),
 ])
 def test_dashboard_converts_linear_values(monkeypatch, units, speed, position):
     """Render speed and odometry position in the selected units."""

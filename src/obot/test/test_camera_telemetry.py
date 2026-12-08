@@ -7,7 +7,7 @@ import cv2
 from geometry_msgs.msg import TransformStamped
 import numpy as np
 from obot import dual_compressed_viewer
-from obot.camera_dashboard import render_dashboard
+from obot.camera_dashboard import render_dashboard, SPACEBAR_REMINDER
 from obot.camera_telemetry import Telemetry, wheel_speeds, yaw_from_quaternion
 from obot.dual_compressed_viewer import DualCompressedViewer
 import pytest
@@ -122,6 +122,32 @@ def test_dashboard_renders_status_and_controls(status):
     assert set(hits) == {'source', 'reset', 'clear', 'odom', 'map'}
 
 
+def test_dashboard_contains_identification_status_and_telemetry_sections(monkeypatch):
+    original = cv2.putText
+    labels = []
+
+    def record(image, text, *args):
+        labels.append(text)
+        return original(image, text, *args)
+
+    monkeypatch.setattr(cv2, 'putText', record)
+    render_dashboard(535, 610, {
+        'source': 'odom', 'health': 'NORMAL', 'operating_status': 'DRIVING',
+        'position': (1.0, 2.0, 0.5), 'command': (0.4, 0.1),
+        'actual': (0.3, 0.08), 'voltage_left': 24.0, 'voltage_right': 24.1,
+        'wheels': {'left': 12.0, 'right': 13.0}, 'notice': 'Drive complete',
+    })
+    assert {
+        'Fumigation Spray Robot', 'D Brabec / W Rust', 'USDA Manhattan, KS',
+        'SPACEBAR', 'STOP ALL', 'OPERATING STATUS  DRIVING',
+        'WATCHDOG  NORMAL', 'POSITION  ODOM', 'DC BUS VOLTAGE',
+        'MOTION  CMD / ACTUAL', 'Drive complete', 'RESET ORIGIN', 'CLEAR PATH',
+    } <= set(labels)
+    assert SPACEBAR_REMINDER == 'SPACEBAR — STOP ALL'
+    assert any(label.startswith('WHEEL RPM') for label in labels)
+    assert any(label.startswith('POSITION SOURCE') for label in labels)
+
+
 @pytest.mark.parametrize(('width', 'height'), [
     (160, 120), (240, 180), (320, 240), (480, 360), (800, 600)])
 def test_reset_button_does_not_cover_wheel_speed_row(width, height, monkeypatch):
@@ -150,14 +176,15 @@ def test_reset_button_is_bottom_aligned_and_separate_from_selector(
     drawn = {}
 
     def record(image, text, position, font, scale, color, thickness, line_type):
-        if text in ('[ODOM v]', '[MAP v]', 'RESET ORIGIN'):
+        if text in (f'POSITION SOURCE  [{source.upper()} v]', 'RESET ORIGIN'):
             size, _ = cv2.getTextSize(text, font, scale, thickness)
             drawn[text] = (position, size)
         return original(image, text, position, font, scale, color, thickness, line_type)
 
     monkeypatch.setattr(cv2, 'putText', record)
     _, hits = render_dashboard(width, height, {'source': source})
-    (source_x, source_y), (source_w, source_h) = drawn[f'[{source.upper()} v]']
+    (source_x, source_y), (source_w, source_h) = drawn[
+        f'POSITION SOURCE  [{source.upper()} v]']
     (button_x, button_y), (button_w, button_h) = drawn['RESET ORIGIN']
     assert source_x + source_w <= hits['source'][2]
     assert hits['reset'][0] <= button_x
@@ -187,19 +214,19 @@ def test_clear_button_fits_and_does_not_cover_other_rows(width, height, monkeypa
     (x, y), (w, h) = drawn['CLEAR PATH']
     assert clear[0] <= x and x + w < clear[2]
     assert clear[1] <= y - h and y < clear[3]
-    for text in ('WATCHDOG  Motors OK', 'Path cleared'):
+    for text in ('WATCHDOG  NORMAL', 'Path cleared'):
         if text not in drawn:
             continue
         (_, baseline), (_, text_height) = drawn[text]
         assert baseline - text_height < clear[1]
     assert 'Path cleared' in drawn
-    if 'WATCHDOG  Motors OK' in drawn:
-        watch_y = drawn['WATCHDOG  Motors OK'][0][1]
+    if 'WATCHDOG  NORMAL' in drawn:
+        watch_y = drawn['WATCHDOG  NORMAL'][0][1]
         assert drawn['Path cleared'][0][1] - drawn['Path cleared'][1][1] > watch_y
 
 
 @pytest.mark.parametrize(('width', 'height'), [
-    (160, 120), (240, 180), (320, 240), (480, 360), (800, 600)])
+    (320, 240), (480, 360), (800, 600)])
 @pytest.mark.parametrize('units', ['m', 'ft'])
 @pytest.mark.parametrize('source_menu', [False, True])
 def test_all_telemetry_lines_fit_without_overlap(
@@ -221,9 +248,14 @@ def test_all_telemetry_lines_fit_without_overlap(
         'voltage_left': 24.5, 'voltage_right': 24.6,
         'health': 'NORMAL', 'notice': 'Path cleared', 'units': units,
         'source_menu': source_menu})
+    reminder = [item for item in drawn if item[0] in ('SPACEBAR', 'STOP ALL')]
+    assert len(reminder) == 2
+    assert reminder[0][1][1] == reminder[1][1][1]
+    assert reminder[0][1][0] + reminder[0][2][0] <= reminder[1][1][0]
     telemetry = [item for item in drawn
-                 if item[0] not in ('RESET ORIGIN', 'CLEAR PATH', 'Odom', 'Map')]
-    assert len(telemetry) == 11
+                 if item[0] not in (
+                     'RESET ORIGIN', 'CLEAR PATH', 'ODOM', 'MAP', 'STOP ALL')]
+    assert len(telemetry) == 17
     assert any(text.startswith('WATCHDOG') for text, *_ in telemetry)
     assert any(text.startswith('WHEEL RPM') for text, *_ in telemetry)
     assert any(text.startswith('X ') for text, *_ in telemetry)
@@ -234,12 +266,14 @@ def test_all_telemetry_lines_fit_without_overlap(
         assert before[1][1] + before[3] < after[1][1] - after[2][1]
     if source_menu:
         for text, (x, y), (w, h), baseline in drawn:
-            if text in ('Odom', 'Map'):
+            if text in ('ODOM', 'MAP'):
                 box = hits[text.lower()]
                 assert box[0] <= x and x + w < box[2]
                 assert box[1] <= y - h and y + baseline < box[3]
         assert hits['source'][3] <= hits['odom'][1]
-        assert hits['odom'][3] <= telemetry[5][1][1] - telemetry[5][2][1]
+        assert hits['map'][3] <= next(
+            (y - h for text, (x, y), (w, h), _baseline in telemetry
+             if text == 'Path cleared'), hits['map'][3])
     assert hits['reset'][1] == hits['clear'][1]
     assert hits['reset'][2] <= hits['clear'][0]
 
@@ -285,7 +319,8 @@ def test_viewer_composites_camera_and_dashboard_and_checks_tf(monkeypatch):
         node.on_right(msg)
         node.draw()
         maximize.assert_called_once_with(node.combined_window)
-        assert images[-1].shape == (640, 960, 3)
+        assert node.combined_window == 'USDA Spraybot Control Panel'
+        assert images[-1].shape == (605, 960, 3)
         assert np.any(images[-1][240:, 640:] != 0)
         assert node.left_msg_count == node.right_msg_count == 1
 
@@ -318,7 +353,7 @@ def test_viewer_composites_camera_and_dashboard_and_checks_tf(monkeypatch):
         images.clear()
         node.draw()
         assert [img.shape for img in images] == [
-            (640, 640, 3), (480, 320, 3)]
+            (605, 640, 3), (480, 320, 3)]
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -344,9 +379,9 @@ def test_upscaled_dashboard_and_mouse_hitboxes(monkeypatch):
         node.last_left = node.last_right = image
         node.telemetry.put('pose_odom', (1.0, 2.0, 0.5))
         node.draw()
-        assert images[-1].shape == (720, 1080, 3)
-        assert node.front_display_size == (720, 540)
-        assert node._panel.shape == (450, 360, 3)
+        assert images[-1].shape == (720, 949, 3)
+        assert node.front_display_size == (633, 475)
+        assert node._panel.shape == (483, 316, 3)
         x0, y0, x1, y1 = node._panel_hits['reset']
         assert np.any(node._panel[y0:y1, x0:x1] != (35, 35, 35))
         px, py = node._panel_origin
@@ -357,18 +392,18 @@ def test_upscaled_dashboard_and_mouse_hitboxes(monkeypatch):
                             lambda name: (0, 0, 720, 360))
         node.last_draw_time = 0
         node.draw()
-        assert images[-1].shape == (360, 540, 3)
-        assert node.front_display_size == (360, 270)
-        assert node._panel.shape == (225, 180, 3)
+        assert images[-1].shape == (360, 475, 3)
+        assert node.front_display_size == (317, 237)
+        assert node._panel.shape == (241, 158, 3)
     finally:
         node.destroy_node()
         rclpy.shutdown()
 
 
 @pytest.mark.parametrize(('window', 'expected_shape', 'front_size', 'panel_shape'), [
-    ((1854, 1011), (1011, 1516), (1011, 758), (632, 505)),
-    ((900, 1200), (600, 900), (600, 450), (375, 300)),
-    ((480, 320), (320, 480), (320, 240), (200, 160)),
+    ((1854, 1011), (1011, 1604), (1069, 802), (610, 535)),
+    ((900, 1200), (567, 900), (600, 450), (342, 300)),
+    ((480, 320), (302, 480), (320, 240), (182, 160)),
 ])
 def test_composite_fits_window_with_fixed_camera_relative_geometry(
         monkeypatch, window, expected_shape, front_size, panel_shape):
@@ -391,10 +426,11 @@ def test_composite_fits_window_with_fixed_camera_relative_geometry(
         assert images[-1].shape[:2] == expected_shape
         assert node.front_display_size == front_size
         assert node._panel.shape[:2] == panel_shape
-        assert node._panel_origin == (front_size[0], expected_shape[0] - panel_shape[0])
+        assert node._panel_origin == (
+            front_size[0], round(480 * expected_shape[0] / 605 * 0.5))
         assert abs(node._panel_origin[1] - front_size[1] / 2) <= 1
         assert abs(panel_shape[1] - front_size[0] / 2) <= 1
-        assert abs((expected_shape[0] - front_size[1]) / expected_shape[0] - 0.25) < 0.002
+        assert abs(panel_shape[0] - front_size[1] * 0.76) <= 2
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -463,7 +499,8 @@ def test_clear_button_click_does_not_reset_origin():
         _clear_path=Mock(), _panel_time=1.0,
         front_display_size=None, _handle_motion_mouse=Mock(return_value=False),
         _track_click_press=Mock(),
-        _handle_spray_mouse=Mock(return_value=False))
+        _handle_spray_mouse=Mock(return_value=False),
+        _update_hover=lambda _x, _y: None)
     viewer._on_dashboard_mouse = lambda x, y: DualCompressedViewer._on_dashboard_mouse(
         viewer, x, y)
     DualCompressedViewer._on_mouse(

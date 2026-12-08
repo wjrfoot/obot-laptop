@@ -1,104 +1,189 @@
-"""OpenCV dashboard drawn only in the space beneath the rear camera."""
+"""Operator-priority telemetry panel beneath the rear camera."""
 
 import math
 
 import cv2
 import numpy as np
 
-from .camera_controls import push_button
+from .camera_controls import button_text_width, push_button, status_color
 from .camera_units import display_linear
+
+
+SPACEBAR_REMINDER = 'SPACEBAR — STOP ALL'
 
 
 def _number(value, digits=2):
     return '--' if value is None else f'{value:+.{digits}f}'
 
 
+def _draw_spacebar_reminder(panel, y0, y1, width, scale, color):
+    """Render the reminder with an em dash using OpenCV's ASCII-only font."""
+    left, right = 'SPACEBAR', 'STOP ALL'
+    thickness = 2
+    gap = max(4, round(width * 0.012))
+    dash_width = max(8, round(scale * 18))
+    while scale > 0.1:
+        (left_w, text_h), baseline = cv2.getTextSize(
+            left, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+        right_w = cv2.getTextSize(
+            right, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0]
+        total_w = left_w + 2 * gap + dash_width + right_w
+        if total_w <= width - 18 and text_h + baseline <= y1 - y0 - 2:
+            break
+        scale *= 0.9
+        dash_width = max(8, round(scale * 18))
+    x = (width - total_w) // 2
+    y = y0 + max(text_h, (y1 - y0 + text_h - baseline) // 2)
+    cv2.putText(panel, left, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                scale, color, thickness, cv2.LINE_AA)
+    dash_x = x + left_w + gap
+    dash_y = y - text_h // 2
+    cv2.line(panel, (dash_x, dash_y), (dash_x + dash_width, dash_y),
+             color, thickness, cv2.LINE_AA)
+    cv2.putText(panel, right, (dash_x + dash_width + gap, y),
+                cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
+
+
+def _draw_row(panel, text, y0, y1, width, scale, color, *, bold=False, centered=False):
+    available_w = max(1, width - 18)
+    thickness = 2 if bold else 1
+    while scale > 0.1:
+        (text_w, text_h), baseline = cv2.getTextSize(
+            text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+        if text_w <= available_w and text_h + baseline <= y1 - y0 - 2:
+            break
+        scale *= 0.9
+    x = max(8, (width - text_w) // 2) if centered else 8
+    y = y0 + max(text_h, (y1 - y0 + text_h - baseline) // 2)
+    cv2.putText(panel, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                scale, color, thickness, cv2.LINE_AA)
+
+
 def render_dashboard(width, height, data):
-    """Return a panel and its image-coordinate hitboxes."""
-    panel = np.full((height, width, 3), (35, 35, 35), dtype=np.uint8)
+    """Return a dashboard panel and image-coordinate hitboxes."""
+    panel = np.full((height, width, 3), (29, 29, 29), dtype=np.uint8)
     if width < 80 or height < 90:
         return panel, {}
-    margin = max(3, width // 80)
-    gap = max(3, margin)
-    button_height = max(18, min(42, height // 8))
-    button_top = height - margin - button_height
-    available_height = button_top - margin - gap
-    row = min(24, available_height / (12 if data.get('source_menu') else 11))
+
+    margin = max(4, round(width * 0.035))
+    button_h = max(22, min(42, round(height * 0.105)))
+    button_top = height - margin - button_h
+    buttons = [
+        ('reset', 'RESET ORIGIN'),
+        ('clear', 'CLEAR PATH'),
+    ]
+    gap = max(8, round(width * 0.05))
+    button_widths = [
+        button_text_width(label, button_h, (width - 2 * margin - gap) // 2)
+        for _, label in buttons
+    ]
+    centers = (width // 2 - gap // 2 - button_widths[0] // 2,
+               width // 2 + gap // 2 + button_widths[1] // 2)
+    hitboxes = {}
+    for (name, label), button_width, center in zip(buttons, button_widths, centers):
+        x0 = center - button_width // 2
+        box = (x0, button_top, x0 + button_width, height - margin)
+        push_button(panel, box, label,
+                    hovered=data.get('hovered_button') == name)
+        hitboxes[name] = box
+
+    project_lines = (
+        ('Fumigation Spray Robot', 0.66, 2, (245, 245, 245)),
+        ('D Brabec / W Rust', 0.53, 1, (220, 220, 220)),
+        ('USDA Manhattan, KS', 0.53, 1, (220, 220, 220)),
+        ('SPACEBAR — STOP ALL', 0.48, 2, (100, 205, 255)),
+    )
+    project_height = min(round(height * 0.24), max(54, round(width * 0.24)))
+    row_h = project_height / len(project_lines)
+    for index, (text, scale, _thickness, color) in enumerate(project_lines):
+        y0, y1 = round(index * row_h), round((index + 1) * row_h)
+        if text == SPACEBAR_REMINDER:
+            _draw_spacebar_reminder(panel, y0, y1, width, scale, color)
+        else:
+            _draw_row(panel, text, y0, y1, width, scale, color,
+                      bold=index == 0, centered=True)
+    cv2.line(panel, (margin, project_height), (width - margin, project_height),
+             (90, 90, 90), 1)
+
     cmd = data.get('command')
     actual = data.get('actual')
     units = data.get('units', 'm')
     wheels = data.get('wheels') or {}
     source = data.get('source', 'odom')
     pose = data.get('position')
-    status = data.get('health')
-    muted = (160, 160, 160)
-    label, ink = {
-        'NORMAL': ('Motors OK', (70, 220, 70)),
-        'RECOVERING': ('Recovering', (0, 210, 255)),
-        'FAULT': ('Motor Fault', (30, 30, 255)),
-    }.get(status, ('No Data', muted))
-    lines = [
-        ('MOTION     CMD   ACTUAL', None),
-        (f'{units}/s  {_number(display_linear(cmd[0] if cmd else None, units)):>6}'
-         f' {_number(display_linear(actual[0] if actual else None, units)):>6}', None),
-        (f'rad/s {_number(cmd[1] if cmd else None):>6}'
-         f' {_number(actual[1] if actual else None):>6}', None),
+    health = data.get('health')
+    watchdog_label, watchdog_color = {
+        'NORMAL': ('NORMAL', (70, 220, 90)),
+        'RECOVERING': ('RECOVERING', (0, 190, 255)),
+        'FAULT': ('FAULT', (40, 45, 255)),
+        'NO_DATA': ('NO DATA', (40, 45, 255)),
+        None: ('NO DATA', (40, 45, 255)),
+    }.get(health, ('NO DATA', (40, 45, 255)))
+
+    status = data.get('operating_status', 'COMMUNICATION LOST')
+    rows = [
+        ('OPERATING STATUS  ' + status, 'status', status_color(status)),
+        ('WATCHDOG  ' + watchdog_label, 'watchdog', watchdog_color),
+        (f'POSITION  {source.upper()}', 'heading', (180, 195, 205)),
+        ((f'X {_number(display_linear(pose[0], units))} {units}   '
+          f'Y {_number(display_linear(pose[1], units))} {units}')
+         if pose is not None else f'X -- {units}   Y -- {units}', 'value', None),
+        (f'HEADING  {_number(math.degrees(pose[2]), 1)} deg'
+         if pose is not None else 'HEADING  --', 'value', None),
+        ('DC BUS VOLTAGE', 'heading', (180, 195, 205)),
+        (f'LEFT  {_number(data.get("voltage_left"), 1)} V    '
+         f'RIGHT  {_number(data.get("voltage_right"), 1)} V', 'value', None),
+        ('MOTION  CMD / ACTUAL', 'heading', (180, 195, 205)),
+        (f'LINEAR  {_number(display_linear(cmd[0] if cmd else None, units))} / '
+         f'{_number(display_linear(actual[0] if actual else None, units))} {units}/s',
+         'value', None),
+        (f'ANGULAR  {_number(cmd[1] if cmd else None)} / '
+         f'{_number(actual[1] if actual else None)} rad/s', 'value', None),
         (f"WHEEL RPM  L {_number(wheels.get('left'), 1)}"
-         f"  R {_number(wheels.get('right'), 1)}", None),
-        (f'[{source.upper()} v]', None),
-        ((f'X {_number(display_linear(pose[0], units))} {units}'
-          f'  Y {_number(display_linear(pose[1], units))} {units}')
-         if pose is not None else f'{source.upper()} UNAVAILABLE', None),
-        (f'Heading {_number(math.degrees(pose[2]), 1)} deg'
-         if pose is not None else 'Heading --', None),
-        ('DC BUS VOLTAGE', None),
-        (f'L {_number(data.get("voltage_left"), 1)} V'
-         f'  R {_number(data.get("voltage_right"), 1)} V', None),
-        ('WATCHDOG  ' + label, ink),
-        (data.get('notice') or '', muted),
+         f"  R {_number(wheels.get('right'), 1)}", 'value', None),
+        (f'POSITION SOURCE  [{source.upper()} v]', 'source', (185, 210, 230)),
     ]
     if data.get('source_menu'):
-        lines.insert(5, ('', None))
-    scale = min(0.55, row / 25.0)
-    thickness = 1
-    while scale > 0.05:
-        sizes = [cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
-                 for text, _ in lines]
-        if all(size[0] <= width - 2 * margin and size[1] + baseline <= row - 2
-               for size, baseline in sizes):
-            break
-        scale *= 0.9
-    for index, ((text, color), (size, baseline)) in enumerate(zip(lines, sizes)):
-        y = round(margin + index * row + (row + size[1] - baseline) / 2)
-        cv2.putText(panel, text, (margin, y), cv2.FONT_HERSHEY_SIMPLEX,
-                    scale, color or (225, 225, 225), thickness, cv2.LINE_AA)
+        rows.append(('', 'menu', None))
+    notice = data.get('notice')
+    if notice:
+        rows.append((notice, 'notice', status_color(notice)))
 
-    middle = width // 2
-    reset = (margin, button_top, middle - gap // 2, height - margin)
-    clear = (middle + gap // 2, button_top, width - margin, height - margin)
-    push_button(panel, reset, 'RESET ORIGIN')
-    push_button(panel, clear, 'CLEAR PATH')
-    selector_width = max(
-        cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0]
-        for text in ('[ODOM v]', '[MAP v]'))
-    selector_right = min(width, margin * 2 + selector_width)
-    hits = {
-        'source': (0, round(margin + 4 * row), selector_right,
-                   round(margin + 5 * row)),
-        'reset': reset,
-        'clear': clear,
-    }
-    if data.get('source_menu'):
-        menu_top = round(margin + 5 * row)
-        menu_bottom = round(margin + 6 * row)
-        for index, (name, label) in enumerate((('odom', 'Odom'), ('map', 'Map'))):
-            x0 = margin + index * (width - 2 * margin) // 2
-            x1 = margin + (index + 1) * (width - 2 * margin) // 2 - gap
-            cv2.rectangle(panel, (x0, menu_top), (x1 - 1, menu_bottom - 1),
-                          (65, 65, 65), -1)
-            size, baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
-            y = round(menu_top + (menu_bottom - menu_top + size[1] - baseline) / 2)
-            cv2.putText(panel, label, (x0 + margin, y), cv2.FONT_HERSHEY_SIMPLEX,
-                        scale, (225, 225, 225), thickness, cv2.LINE_AA)
-            hits[name] = (x0, menu_top, x1, menu_bottom)
-    return panel, hits
+    content_top = project_height + margin // 2
+    content_bottom = button_top - margin
+    row_height = max(1.0, (content_bottom - content_top) / len(rows))
+    row_boxes = {}
+    for index, (text, kind, color) in enumerate(rows):
+        y0 = round(content_top + index * row_height)
+        y1 = round(content_top + (index + 1) * row_height)
+        if kind == 'heading':
+            scale, color, bold = 0.47, color, True
+        elif kind == 'status':
+            scale, color, bold = 0.66, status_color(status), True
+        elif kind == 'watchdog':
+            scale, bold = 0.54, True
+        elif kind == 'notice':
+            scale, bold = 0.56, True
+        else:
+            scale, bold = 0.53, kind == 'source'
+        if kind != 'menu':
+            _draw_row(panel, text, y0, y1, width, scale,
+                      color or (225, 225, 225), bold=bold)
+        if kind in ('source', 'menu'):
+            row_boxes[kind] = (0, y0, width, y1)
+        if kind in ('heading', 'watchdog') and index:
+            cv2.line(panel, (margin, y0), (width - margin, y0), (48, 48, 48), 1)
+
+    if 'source' in row_boxes:
+        hitboxes['source'] = row_boxes['source']
+    if data.get('source_menu') and 'menu' in row_boxes:
+        x0, y0, x1, y1 = row_boxes['menu']
+        menu_gap = max(3, margin // 2)
+        half = (x1 - x0 - 2 * margin - menu_gap) // 2
+        for index, (name, label) in enumerate((('odom', 'ODOM'), ('map', 'MAP'))):
+            left = margin + index * (half + menu_gap)
+            box = (left, y0, left + half, y1)
+            push_button(panel, box, label, selected=name == source,
+                        hovered=data.get('hovered_button') == name)
+            hitboxes[name] = box
+    return panel, hitboxes

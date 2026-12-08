@@ -68,9 +68,7 @@ class Telemetry:
             result['position'] = (
                 relative_pose(pose, self.origins[self.source])
                 if pose is not None else None)
-            result['notice'] = (
-                self.notice[1] if self.notice and now < self.notice[0]
-                else None)
+            result['notice'] = self.notice[1] if self.notice else None
             return result
 
     def select(self, source):
@@ -81,7 +79,7 @@ class Telemetry:
 
     def show_notice(self, message):
         with self.lock:
-            self.notice = (self.clock() + 3.0, message)
+            self.notice = (float('inf'), message)
 
     def reset(self):
         now = self.clock()
