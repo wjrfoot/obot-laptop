@@ -414,6 +414,12 @@ Configure the appropriate network interface when installing the software on anot
 
 ## CYD Spray Controller
 
+**Development suspended indefinitely.** The CYD source and development
+branches are preserved, but CYD operation and firmware are outside the
+December 8, 2026 OBot-2 operational acceptance scope. Historical CYD
+installation guidance, including the installation guide, does not authorize
+firmware deployment or hardware integration.
+
 The CYD firmware is located under:
 
 `firmware/cyd_spray_controller`

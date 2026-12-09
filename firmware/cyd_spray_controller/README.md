@@ -1,5 +1,10 @@
 # CYD spray controller firmware
 
+**Development suspended indefinitely.** This source is preserved, but CYD
+operation and firmware are outside the December 8, 2026 OBot-2 operational
+acceptance scope. The setup and upload instructions below are historical and
+do not authorize firmware deployment or hardware integration.
+
 PlatformIO firmware for an ESP32-2432S028R "Cheap Yellow Display" (CYD) board
 used as:
 
