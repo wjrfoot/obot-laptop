@@ -1,35 +1,24 @@
 #!/usr/bin/env python3
 
+import time
+
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Joy
 from geometry_msgs.msg import TwistStamped
 
+from .tank_mixer_safety import (
+    OutputKind,
+    TankMixerController,
+)
+
 
 DEFAULT_LOW_SPEED_SCALE = 0.35
 
 
-def clamp(x, lo, hi):
-    return max(lo, min(hi, x))
-
-
-def apply_deadband(x, deadband):
-    """
-    Deadband with rescaling:
-      |x| <= deadband -> 0
-      otherwise rescale remaining range back to [-1, 1]
-    """
-    if abs(x) <= deadband:
-        return 0.0
-
-    sign = 1.0 if x > 0 else -1.0
-    scaled = (abs(x) - deadband) / (1.0 - deadband)
-    return sign * clamp(scaled, 0.0, 1.0)
-
-
 class TankMixerNode(Node):
-    def __init__(self):
-        super().__init__("tank_mixer_node")
+    def __init__(self, **node_kwargs):
+        super().__init__("tank_mixer_node", **node_kwargs)
 
         # ---------------- Topics ----------------
         self.declare_parameter("joy_topic", "/joy")
@@ -43,12 +32,18 @@ class TankMixerNode(Node):
         # ---------------- Axes (tank) ----------------
         self.declare_parameter("left_axis", 1)
         self.declare_parameter("right_axis", 4)
+        # Left stick sideways alone spins in place. The right stick's
+        # sideways axis must also be inside the deadband. -1 disables both.
+        self.declare_parameter("left_turn_axis", 0)
+        self.declare_parameter("right_turn_axis", 3)
 
         self.declare_parameter("invert_left", False)
         self.declare_parameter("invert_right", False)
 
         # ---------------- Feel / scaling ----------------
-        self.declare_parameter("deadband", 0.20)
+        # Sticks are non-proportional: above this fraction of
+        # travel the stick reads as fully on, otherwise off.
+        self.declare_parameter("deadband", 0.50)
         self.declare_parameter("track_width", 0.40)   # meters
         self.declare_parameter("max_linear", 1.0)     # m/s
 
@@ -68,8 +63,9 @@ class TankMixerNode(Node):
 
         # ---------------- Speed behavior ----------------
         # Base operation is low speed while enabled.
-        # fast_mode_button allows full speed only for forward,
-        # dual-stick drive.
+        # Holding fast_mode_button (right bumper) is a simple
+        # high-speed boost: full speed while held, low speed
+        # otherwise, regardless of stick direction.
         self.declare_parameter("fast_mode_button", 5)
         self.declare_parameter(
             "low_speed_scale",
@@ -80,13 +76,6 @@ class TankMixerNode(Node):
         self.declare_parameter(
             "slow_mode_scale",
             DEFAULT_LOW_SPEED_SCALE
-        )
-
-        # Full speed only when left/right stick commands are
-        # close enough to straight.
-        self.declare_parameter(
-            "full_speed_turn_tolerance",
-            0.10
         )
 
         # ---------------- Single-stick low speed ----------------
@@ -116,6 +105,14 @@ class TankMixerNode(Node):
 
         self.right_axis = int(
             self.get_parameter("right_axis").value
+        )
+
+        self.left_turn_axis = int(
+            self.get_parameter("left_turn_axis").value
+        )
+
+        self.right_turn_axis = int(
+            self.get_parameter("right_turn_axis").value
         )
 
         self.invert_left = bool(
@@ -178,31 +175,33 @@ class TankMixerNode(Node):
         ):
             self.low_speed_scale = legacy_slow_mode_scale
 
-        self.full_speed_turn_tolerance = float(
-            self.get_parameter(
-                "full_speed_turn_tolerance"
-            ).value
-        )
-
         self.single_stick_low_speed_scale = float(
             self.get_parameter(
                 "single_stick_low_speed_scale"
             ).value
         )
 
-        # Most gamepads report forward stick as negative unless
-        # explicitly inverted.
-        #
-        # Derive the sign that should be treated as forward after
-        # inversion settings are applied.
-        self.forward_axis_sign = (
-            1.0
-            if (self.invert_left and self.invert_right)
-            else -1.0
-        )
-
         # ---------------- State ----------------
         self.last_joy_time = None
+        self._last_invalid_warning_time = None
+        self.controller = TankMixerController(
+            left_axis=self.left_axis,
+            right_axis=self.right_axis,
+            left_turn_axis=self.left_turn_axis,
+            right_turn_axis=self.right_turn_axis,
+            invert_left=self.invert_left,
+            invert_right=self.invert_right,
+            deadband=self.deadband,
+            track_width=self.track_width,
+            max_linear=self.max_linear,
+            enable_button=self.enable_button,
+            enable_axis=self.enable_axis,
+            enable_axis_threshold=self.enable_axis_threshold,
+            require_enable=self.require_enable,
+            fast_mode_button=self.fast_mode_button,
+            low_speed_scale=self.low_speed_scale,
+            single_stick_low_speed_scale=self.single_stick_low_speed_scale,
+        )
 
         # ---------------- ROS interfaces ----------------
         self.publisher = self.create_publisher(
@@ -210,6 +209,8 @@ class TankMixerNode(Node):
             self.cmd_vel_out,
             10
         )
+
+        self._manual_driving = False
 
         self.subscription = self.create_subscription(
             Joy,
@@ -226,76 +227,35 @@ class TankMixerNode(Node):
         self.get_logger().info(
             "Tank mixer started | "
             f"axes(L,R)=({self.left_axis},{self.right_axis}) "
-            f"deadband={self.deadband} "
+            f"stick_threshold={self.deadband} "
             f"enable_button={self.enable_button} "
             f"enable_axis={self.enable_axis} "
             f"fast_mode_button={self.fast_mode_button} "
             f"low_speed_scale={self.low_speed_scale} "
             f"single_stick_scale="
             f"{self.single_stick_low_speed_scale} "
-            f"full_speed_turn_tolerance="
-            f"{self.full_speed_turn_tolerance} "
             f"cmd_vel_out={self.cmd_vel_out} "
             f"frame_id={self.frame_id}"
         )
 
         self.get_logger().info(
-            "Gate mode active: full speed requires holding "
-            "fast_mode_button + forward dual-stick straight drive "
-            f"(forward_axis_sign={self.forward_axis_sign:+.0f})"
+            "Non-proportional sticks: above "
+            f"{self.deadband * 100:.0f}% travel is full on, "
+            "below is off. Holding fast_mode_button boosts to "
+            "full speed."
         )
+        if self.controller.configuration_error:
+            self.get_logger().error(
+                'Tank mixer disabled by invalid configuration: '
+                f'{self.controller.configuration_error}')
 
-    # ---------- Helpers ----------
-
-    def _get_axis(self, msg: Joy, idx: int) -> float:
-        if idx < 0:
-            return 0.0
-
-        if idx >= len(msg.axes):
+    def _warn_invalid_joy(self, warning):
+        now = time.monotonic()
+        if (self._last_invalid_warning_time is None
+                or now - self._last_invalid_warning_time >= 2.0):
             self.get_logger().warn(
-                f"Axis index {idx} out of range "
-                f"(len={len(msg.axes)})"
-            )
-            return 0.0
-
-        return float(msg.axes[idx])
-
-    def _get_button(self, msg: Joy, idx: int) -> bool:
-        if idx < 0:
-            return False
-
-        if idx >= len(msg.buttons):
-            self.get_logger().warn(
-                f"Button index {idx} out of range "
-                f"(len={len(msg.buttons)})"
-            )
-            return False
-
-        return bool(msg.buttons[idx])
-
-    def _is_enabled(self, msg: Joy) -> bool:
-        # If gating is off, always enabled.
-        if not self.require_enable:
-            return True
-
-        # Button gating.
-        if self.enable_button >= 0:
-            return self._get_button(
-                msg,
-                self.enable_button
-            )
-
-        # Axis gating (e.g. trigger).
-        if self.enable_axis >= 0:
-            val = self._get_axis(
-                msg,
-                self.enable_axis
-            )
-            return val > self.enable_axis_threshold
-
-        # If require_enable is True but no control is configured,
-        # treat as disabled for safety.
-        return False
+                f'Ignoring malformed or unsafe Joy input: {warning}')
+            self._last_invalid_warning_time = now
 
     def _publish_twist(
         self,
@@ -326,134 +286,28 @@ class TankMixerNode(Node):
 
     def joy_callback(self, msg: Joy):
         self.last_joy_time = self.get_clock().now()
-
-        # Hold-to-drive.
-        enabled = self._is_enabled(msg)
-
-        if not enabled:
-            # On deadman release, publish exactly one stop command,
-            # then remain silent so twist_mux can hand control to Nav2.
-            if getattr(self, "_teleop_was_enabled", False):
+        axes = getattr(msg, 'axes', None)
+        buttons = getattr(msg, 'buttons', None)
+        output = self.controller.process(axes, buttons)
+        if output.warning:
+            self._warn_invalid_joy(output.warning)
+        if output.kind is OutputKind.STOP:
+            if self._manual_driving:
                 self._publish_twist()
-
-            self._teleop_was_enabled = False
-            return
-
-        self._teleop_was_enabled = True
-
-        # Read tank axes.
-        L = self._get_axis(
-            msg,
-            self.left_axis
-        )
-
-        R = self._get_axis(
-            msg,
-            self.right_axis
-        )
-
-        if self.invert_left:
-            L *= -1.0
-
-        if self.invert_right:
-            R *= -1.0
-
-        L = apply_deadband(
-            clamp(L, -1.0, 1.0),
-            self.deadband
-        )
-
-        R = apply_deadband(
-            clamp(R, -1.0, 1.0),
-            self.deadband
-        )
-
-        # Base behavior: low speed when enabled.
-        low_speed_scale = (
-            self.max_linear *
-            self.low_speed_scale
-        )
-
-        single_stick_active = (
-            (L == 0.0) != (R == 0.0)
-        )
-
-        dual_stick_active = (
-            (L != 0.0) and (R != 0.0)
-        )
-
-        turning = (
-            abs(R - L) >
-            self.full_speed_turn_tolerance
-        )
-
-        forward_dual_stick = (
-            (L * self.forward_axis_sign > 0.0)
-            and
-            (R * self.forward_axis_sign > 0.0)
-        )
-
-        # Full speed override is a strict hold-to-run gate:
-        #
-        # - fast button must be held
-        # - enable control must be held
-        # - both sticks must be forward
-        # - both sticks must be active
-        # - command must be approximately straight
-        #
-        # Spinning, one-wheel turning, or reverse motion always
-        # stays low speed.
-        fast_pressed = self._get_button(
-            msg,
-            self.fast_mode_button
-        )
-
-        enable_pressed = (
-            self._get_button(
-                msg,
-                self.enable_button
+                self._manual_driving = False
+        elif output.kind is OutputKind.DRIVE:
+            moving = (
+                abs(output.linear_x) > 1e-9
+                or abs(output.angular_z) > 1e-9
             )
-            if self.enable_button >= 0
-            else enabled
-        )
-
-        full_speed_allowed = (
-            fast_pressed
-            and enable_pressed
-            and dual_stick_active
-            and forward_dual_stick
-            and (not turning)
-        )
-
-        scale = (
-            self.max_linear
-            if full_speed_allowed
-            else low_speed_scale
-        )
-
-        # If only one stick is engaged after deadband,
-        # run at reduced low speed.
-        if single_stick_active:
-            scale = (
-                low_speed_scale *
-                self.single_stick_low_speed_scale
-            )
-
-        # Tank mixing to linear/angular velocity.
-        v = (L + R) * 0.5 * scale
-
-        tw = (
-            self.track_width
-            if abs(self.track_width) > 1e-6
-            else 1e-6
-        )
-
-        w = (R - L) / tw * scale
-
-        self._publish_twist(
-            linear_x=v,
-            angular_z=w
-        )
+            if moving:
+                self._manual_driving = True
+                self._publish_twist(
+                    linear_x=output.linear_x,
+                    angular_z=output.angular_z)
+            elif self._manual_driving:
+                self._publish_twist()
+                self._manual_driving = False
 
     def watchdog(self):
         if self.joy_timeout_sec <= 0:
@@ -469,7 +323,8 @@ class TankMixerNode(Node):
         ).nanoseconds / 1e9
 
         if dt > self.joy_timeout_sec:
-            if getattr(self, "_teleop_was_enabled", False):
+            output = self.controller.timeout()
+            if output.kind is OutputKind.STOP:
                 self.get_logger().info(
                     "Watchdog timeout: "
                     f"no Joy message for {dt:.3f}s "
@@ -479,7 +334,6 @@ class TankMixerNode(Node):
 
                 self._publish_twist()
 
-            self._teleop_was_enabled = False
             self.last_joy_time = None
 
 
