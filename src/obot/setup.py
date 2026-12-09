@@ -22,6 +22,10 @@ setup(
             glob('launch/*.launch.py'),
         ),
         (
+            os.path.join('share', package_name, 'config'),
+            glob('config/*.yaml'),
+        ),
+        (
             os.path.join('share', package_name, 'rviz'),
             glob('rviz/*.rviz'),
         ),
@@ -40,14 +44,17 @@ setup(
     entry_points={
         'console_scripts': [
             'tank_mixer_node = obot.tank_mixer_node:main',
+             'single_stick_mixer_node = obot.single_stick_mixer_node:main',
             'wifi_signal_sampler = obot.wifi_signal_sampler:main',
             'wifi_heatmap_aggregator = obot.wifi_heatmap_aggregator:main',
             'wifi_area_surveyor = obot.wifi_area_surveyor:main',
             'view2cams = obot.dual_compressed_viewer:main',
             'view3cams = obot.triple_compressed_viewer:main',
             'joy_spray_node = obot.joy_spray_node:main',
-            'odomsprayrecord = obot.odomsprayrecord:main',
+            'odom_spray_record = obot.odom_spray_record:main',
+            'spray_rumble_node = obot.spray_rumble_node:main',
             'spray_mission_console = obot.spray_mission_console:main',
+            'odrive_bus_voltage_node = obot.odrive_bus_voltage_node:main',
         ],
     },
 )
